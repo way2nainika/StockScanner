@@ -1,78 +1,167 @@
-import os
-from datetime import datetime, timezone
-from typing import List
-import httpx
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+from datetime import datetime
 
-API_KEY = os.getenv("TWELVE_DATA_API_KEY")
-BASE_URL = "https://api.twelvedata.com"
-DEFAULT_SYMBOLS = ["NVDA", "AMD", "MU", "PLTR", "MRVL"]
-
-app = FastAPI(title="StockScanner API", version="0.1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Restrict this to your app/backend domain before deployment.
-    allow_credentials=False,
-    allow_methods=["GET"],
-    allow_headers=["*"],
+st.set_page_config(
+    page_title="StockScanner",
+    page_icon="📈",
+    layout="wide"
 )
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
+st.title("📈 StockScanner")
+st.subheader("US Technology Stock Market Scanner")
 
-async def get_quote(client: httpx.AsyncClient, symbol: str):
-    if not API_KEY:
-        raise HTTPException(status_code=503, detail="Set TWELVE_DATA_API_KEY on the backend.")
-    response = await client.get(
-        f"{BASE_URL}/quote",
-        params={"symbol": symbol, "apikey": API_KEY},
-        timeout=20,
+stocks = {
+    "NVDA": "NVIDIA",
+    "AMD": "Advanced Micro Devices",
+    "MU": "Micron Technology",
+    "PLTR": "Palantir",
+    "MRVL": "Marvell Technology"
+}
+
+st.caption("Market data provided by Yahoo Finance. Data may be delayed.")
+
+if st.button("🔄 Refresh Stock Data"):
+    st.cache_data.clear()
+
+@st.cache_data(ttl=60)
+def get_stock_data(symbol):
+    ticker = yf.Ticker(symbol)
+    data = ticker.history(period="1d", interval="5m")
+
+    if data.empty:
+        return None
+
+    data = data.dropna()
+
+    if data.empty:
+        return None
+
+    current = float(data["Close"].iloc[-1])
+    opening = float(data["Open"].iloc[0])
+    high = float(data["High"].max())
+    low = float(data["Low"].min())
+    volume = int(data["Volume"].sum())
+
+    typical_price = (
+        data["High"] + data["Low"] + data["Close"]
+    ) / 3
+
+    total_volume = data["Volume"].sum()
+
+    vwap = (
+        (typical_price * data["Volume"]).sum() / total_volume
+        if total_volume > 0 else 0
     )
-    response.raise_for_status()
-    data = response.json()
-    if "code" in data or "status" in data and data.get("status") == "error":
-        raise HTTPException(status_code=502, detail=data.get("message", "Market-data provider error"))
-    def num(key):
-        try:
-            return float(data[key])
-        except (KeyError, TypeError, ValueError):
-            return None
+
+    change = current - opening
+    change_pct = (change / opening * 100) if opening else 0
+
+    signal = (
+        "Bullish"
+        if current > vwap and change_pct > 0
+        else "Bearish"
+        if current < vwap and change_pct < 0
+        else "Neutral"
+    )
+
     return {
-        "symbol": symbol,
-        "name": data.get("name", symbol),
-        "exchange": data.get("exchange"),
-        "currency": data.get("currency", "USD"),
-        "price": num("close") or num("price"),
-        "change": num("change"),
-        "percent_change": num("percent_change"),
-        "open": num("open"),
-        "high": num("high"),
-        "low": num("low"),
-        "previous_close": num("previous_close"),
-        "volume": num("volume"),
-        "timestamp": data.get("datetime"),
+        "Price": current,
+        "Open": opening,
+        "High": high,
+        "Low": low,
+        "Change %": change_pct,
+        "Volume": volume,
+        "VWAP": vwap,
+        "Signal": signal
     }
 
-@app.get("/stocks")
-async def stocks(symbols: str = Query(",".join(DEFAULT_SYMBOLS))):
-    requested = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-    if not requested or len(requested) > 20:
-        raise HTTPException(status_code=400, detail="Provide between 1 and 20 ticker symbols.")
-    if any(not s.replace(".", "").replace("-", "").isalnum() for s in requested):
-        raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
-    async with httpx.AsyncClient() as client:
-        results = []
-        errors = []
-        for symbol in requested:
+if st.button("📊 Scan All 5 Stocks"):
+    st.session_state["scan"] = True
+
+if st.session_state.get("scan", True):
+
+    results = []
+
+    with st.spinner("Scanning technology stocks..."):
+
+        for symbol, company in stocks.items():
+
             try:
-                results.append(await get_quote(client, symbol))
-            except Exception as exc:
-                errors.append({"symbol": symbol, "error": str(exc)})
-    return {
-        "as_of": datetime.now(timezone.utc).isoformat(),
-        "stocks": results,
-        "errors": errors,
-        "note": "Quotes may be delayed or limited by your market-data subscription."
-    }
+                stock = get_stock_data(symbol)
+
+                if stock:
+                    stock["Symbol"] = symbol
+                    stock["Company"] = company
+                    results.append(stock)
+
+            except Exception as e:
+                st.warning(f"Unable to retrieve {symbol}: {e}")
+
+    if results:
+
+        df = pd.DataFrame(results)
+
+        st.success(f"Successfully scanned {len(df)} stocks")
+
+        st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.subheader("📊 Individual Stock Analysis")
+
+        for item in results:
+
+            with st.expander(
+                f"{item['Symbol']} - {item['Company']}"
+            ):
+
+                c1, c2, c3 = st.columns(3)
+
+                c1.metric(
+                    "Current Price",
+                    f"${item['Price']:.2f}"
+                )
+
+                c2.metric(
+                    "Change %",
+                    f"{item['Change %']:.2f}%"
+                )
+
+                c3.metric(
+                    "VWAP",
+                    f"${item['VWAP']:.2f}"
+                )
+
+                st.write("Opening Price:", f"${item['Open']:.2f}")
+                st.write("Day High:", f"${item['High']:.2f}")
+                st.write("Day Low:", f"${item['Low']:.2f}")
+                st.write("Volume:", f"{item['Volume']:,}")
+                st.write("Screening Signal:", item["Signal"])
+
+                if item["Signal"] == "Bullish":
+                    st.success("Positive price and VWAP conditions")
+                elif item["Signal"] == "Bearish":
+                    st.error("Negative price and VWAP conditions")
+                else:
+                    st.info("Mixed market conditions")
+
+        st.caption(
+            "Last scanned: " +
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        )
+
+    else:
+        st.warning(
+            "No stock data available. Please try again during market hours."
+        )
+
+st.divider()
+
+st.caption(
+    "StockScanner MVP | Educational screening tool. "
+    "Signals are indicators, not buy or sell recommendations."
+)
